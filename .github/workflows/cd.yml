@@ -1,0 +1,148 @@
+name: CD
+
+on:
+  push:
+    branches:
+      - main      # → production
+      - staging   # → staging
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false  # Never cancel a deploy in progress
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: cortracker-scm-ai
+  ECS_CLUSTER_PROD: cortracker-prod
+  ECS_CLUSTER_STAGING: cortracker-staging
+  ECS_SERVICE: scm-ai-api
+
+jobs:
+  deploy:
+    name: Build → Push ECR → Deploy ECS
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── AWS Auth ────────────────────────────────────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ── ECR Login ───────────────────────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── Build & Push ────────────────────────────────────────────────────
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-8)
+          BRANCH=${{ github.ref_name }}
+          ECR_URI=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "image_uri=${ECR_URI}:${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "latest_uri=${ECR_URI}:${BRANCH}-latest" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push to ECR
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_uri }}
+            ${{ steps.meta.outputs.latest_uri }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+
+      # ── Deploy to ECS ────────────────────────────────────────────────────
+      - name: Set deployment environment
+        id: env
+        run: |
+          if [[ "${{ github.ref_name }}" == "main" ]]; then
+            echo "cluster=${{ env.ECS_CLUSTER_PROD }}" >> $GITHUB_OUTPUT
+            echo "env_name=production" >> $GITHUB_OUTPUT
+          else
+            echo "cluster=${{ env.ECS_CLUSTER_STAGING }}" >> $GITHUB_OUTPUT
+            echo "env_name=staging" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download current ECS task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.ECS_SERVICE }} \
+            --query taskDefinition \
+            > task-def.json
+
+      - name: Update task definition with new image
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def.json
+          container-name: scm-ai-api
+          image: ${{ steps.meta.outputs.image_uri }}
+
+      - name: Deploy to ECS (rolling update)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ steps.env.outputs.cluster }}
+          wait-for-service-stability: true
+          wait-for-minutes: 10
+
+      # ── Post-deploy ──────────────────────────────────────────────────────
+      - name: Run smoke tests
+        run: |
+          SERVICE_URL="${{ steps.env.outputs.env_name == 'production' && secrets.PROD_API_URL || secrets.STAGING_API_URL }}"
+          echo "Running smoke tests against $SERVICE_URL"
+          curl -f "${SERVICE_URL}/health" || exit 1
+          curl -f "${SERVICE_URL}/ready" || exit 1
+          echo "✅ Smoke tests passed"
+
+      - name: Notify deployment success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ *${{ env.ECS_SERVICE }}* deployed to *${{ steps.env.outputs.env_name }}*",
+              "attachments": [{
+                "color": "good",
+                "fields": [
+                  {"title": "Image", "value": "${{ steps.meta.outputs.short_sha }}", "short": true},
+                  {"title": "Branch", "value": "${{ github.ref_name }}", "short": true},
+                  {"title": "Author", "value": "${{ github.actor }}", "short": true}
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify deployment failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "🚨 *${{ env.ECS_SERVICE }}* deployment to *${{ steps.env.outputs.env_name }}* FAILED",
+              "attachments": [{"color": "danger", "fields": [
+                {"title": "Branch", "value": "${{ github.ref_name }}", "short": true},
+                {"title": "Run", "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "short": false}
+              ]}]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
